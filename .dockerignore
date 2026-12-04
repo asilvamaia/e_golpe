@@ -43,3 +43,15 @@ migration_log.txt
 version.txt
 sistema.log
 clean_cache.py
+
+# Defense in depth for local secrets, SQLite WAL files, and exports.
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/*.db-shm
+**/*.db-wal
+**/*.sqlite
+**/*.sqlite3-shm
+**/*.sqlite3-wal
+**/usuarios_cadastrados.json

@@ -19,7 +19,6 @@ from core import (
     validar_seguranca_url, 
     limpar_dominio, 
     carregar_listas_seguranca,
-    checar_dominio_whitelist,
     checar_dominio_blacklist,
     orquestrar_coleta_dados_url,
     analisar_com_ia,        
@@ -941,8 +940,7 @@ else:
         status_box = st.empty()
         status_box.markdown(f"<div class='status-card'>🔎 Iniciando auditoria...</div>", unsafe_allow_html=True)
         
-        user_ip = get_remote_ip()
-        meta_web = {"origem": f"Web ({user_ip})"}
+        meta_web = {"origem": "streamlit"}
         resultado_final = ""
         dados_tecnicos_capturados = None
 
@@ -965,7 +963,7 @@ else:
                     """
                 else:
                     resultado_final = f"""
-                    **Veredito:** :green[**SEGURA**]
+                    **Veredito:** :orange[**NÃO ENCONTRADA NA BASE**]
 
                     🛡️ **Nível de Segurança:** 100/100
 
@@ -1041,19 +1039,9 @@ else:
                             url_final = url_validada
                             domain_clean = limpar_dominio(url_final)
                             
-                            eh_confiavel = checar_dominio_whitelist(domain_clean)
-                            
-                            if eh_confiavel:
-                                resultado_final = f"**Veredito:** :green[**SEGURO**]\n\n**Score:** 100/100\n\n✅ **SITE OFICIAL:** {domain_clean}\nEste é um domínio verificado."
-                            else:
-                                cache_analise, cache_dados = checar_cache_analise(url_final)
-                                if cache_analise:
-                                    dados_tecnicos_capturados = cache_dados
-                                    resultado_final = cache_analise + "\n\n*(⚡ Resultado obtido do Cache)*"
-                                else:
-                                    dados = asyncio.run(orquestrar_coleta_dados_url(url_final))
-                                    dados_tecnicos_capturados = dados 
-                                    resultado_final = asyncio.run(analisar_com_ia(url_final, dados, origem="streamlit", metadados=meta_web))
+                            dados = asyncio.run(orquestrar_coleta_dados_url(url_final))
+                            dados_tecnicos_capturados = dados
+                            resultado_final = asyncio.run(analisar_com_ia(url_final, dados, origem="streamlit", metadados=meta_web))
                 else:
                     status_box.markdown(f"<div class='status-card'>🧠 IA lendo mensagem...</div>", unsafe_allow_html=True)
                     cache_analise, _ = checar_cache_analise(texto_analise)
@@ -1070,16 +1058,17 @@ else:
             
         except Exception as e:
             status_box.empty()
-            st.error(f"Erro interno: {e}")
-            registrar_log(f"Erro Frontend: {e}", "ERRO")
+            st.session_state['ultimo_resultado_ia'] = "Não foi possível concluir a consulta. Nenhum resultado foi verificado."
+            registrar_log("Falha na consulta do Streamlit.", "ERRO")
         
         st.session_state['processing'] = False
+        st.session_state['senha_para_analisar'] = None
         st.rerun()
 
     if st.session_state['ultimo_resultado_ia']:
         txt_orig = st.session_state['texto_para_analisar']
         resumo = txt_orig[:60] + "..." if len(txt_orig) > 60 else txt_orig
-        st.markdown(f"<div class='context-box'>Analisando: <b>{resumo}</b></div>", unsafe_allow_html=True)
+        st.text(f"Analisando: {resumo}")
 
         txt_ia = st.session_state['ultimo_resultado_ia']
         

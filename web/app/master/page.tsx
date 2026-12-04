@@ -64,7 +64,27 @@ export default function MasterPage() {
     finally { setLoading(false); }
   }
 
-  async function logout() { await fetch("/api/master/logout", { method: "POST" }); setAuthenticated(false); setSummary(null); }
+  async function logout() {
+    setPassword("");
+    setError("");
+    try {
+      const response = await fetch("/api/master/logout", { method: "POST", cache: "no-store" });
+      const data = await response.json();
+      if (data.authenticated !== false) throw new Error(data.detail || "Não foi possível encerrar a sessão.");
+      setAuthenticated(false);
+      setSummary(null);
+      setItems([]);
+      setDomains([]);
+      setLogs([]);
+      setMediaFile(null);
+      setMediaResult(null);
+      setMediaUrl("");
+      setTab("overview");
+      if (!data.revoked) setError(data.detail || "O servidor não confirmou a revogação da sessão.");
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Não foi possível encerrar a sessão.");
+    }
+  }
   async function selectTab(selected: Tab) { setTab(selected); setError(""); if (selected !== "media-auth") await loadTab(selected); }
   async function analyzeMedia(event: FormEvent) {
     event.preventDefault();

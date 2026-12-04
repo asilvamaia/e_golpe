@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Text, DateTime, JSON
+from sqlalchemy import Column, Integer, BigInteger, String, Text, DateTime, JSON
 from sqlalchemy.orm import declarative_base
 from datetime import datetime
 
@@ -38,3 +38,16 @@ class AmeacaCache(Base):
     id = Column(Integer, primary_key=True, autoincrement=True)
     url = Column(String, index=True, unique=True)
     added_at = Column(DateTime, default=datetime.utcnow)
+
+
+class MasterSession(Base):
+    __tablename__ = "master_sessions"
+    token_digest = Column(String(64), primary_key=True)
+    expires_at_epoch = Column(BigInteger, nullable=False, index=True)
+
+
+class SecurityRateBucket(Base):
+    __tablename__ = "security_rate_buckets"
+    bucket_key = Column(String(64), primary_key=True)
+    bucket_epoch = Column(BigInteger, primary_key=True, index=True)
+    attempts = Column(Integer, nullable=False)

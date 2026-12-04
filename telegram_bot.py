@@ -61,7 +61,7 @@ def registrar_usuario(user_id):
                 "🔔 *Bem-vindo ao IA Contra Fraude!*\n\nVocê agora está protegido. Envie qualquer link suspeito ou mensagem duvidosa e eu analisarei para você!", 
                 parse_mode='Markdown'
             )
-            registrar_log(f"Novo usuário registrado no Telegram: {user_id}", "INFO")
+            registrar_log("Usuário do Telegram registrado.", "INFO")
     finally:
         db.close()
 
@@ -82,7 +82,7 @@ if bot:
         registrar_usuario(message.from_user.id)
         texto_usuario = message.text
         url = extrair_url(texto_usuario)
-        meta_telegram = {"origem": "Telegram", "user_id": message.from_user.id, "nome": message.from_user.first_name}
+        meta_telegram = {"origem": "telegram"}
 
         if url:
             msg_wait = bot.reply_to(message, "🔎 Verificando link...")
@@ -108,7 +108,7 @@ if bot:
                     
                 bot.edit_message_text(chat_id=message.chat.id, message_id=msg_wait.message_id, text=analise, parse_mode="Markdown")
             except Exception as e:
-                bot.edit_message_text(chat_id=message.chat.id, message_id=msg_wait.message_id, text=f"Erro: {e}")
+                bot.edit_message_text(chat_id=message.chat.id, message_id=msg_wait.message_id, text="Não foi possível verificar agora.")
         else:
             msg_wait = bot.reply_to(message, "🔎 Lendo mensagem...")
             
@@ -121,7 +121,7 @@ if bot:
                      analise = analisar_texto_ia(texto_usuario, origem="telegram", metadados=meta_telegram)
                 bot.edit_message_text(chat_id=message.chat.id, message_id=msg_wait.message_id, text=analise, parse_mode="Markdown")
             except Exception as e:
-                bot.edit_message_text(chat_id=message.chat.id, message_id=msg_wait.message_id, text=f"Erro: {e}")
+                bot.edit_message_text(chat_id=message.chat.id, message_id=msg_wait.message_id, text="Não foi possível verificar agora.")
 
     @bot.message_handler(content_types=['photo', 'document'])
     def processar_arquivo(message):
@@ -143,17 +143,21 @@ if bot:
             mime_type = "image/jpeg"
             origem_meta = "Telegram (Imagem)"
             
-        meta_telegram = {"origem": origem_meta, "user_id": message.from_user.id, "nome": message.from_user.first_name}
+        meta_telegram = {"origem": "telegram"}
         
         try:
             file_info = bot.get_file(file_info_id)
+            if not file_info.file_size or not 1 <= file_info.file_size <= 20 * 1024 * 1024:
+                bot.edit_message_text(chat_id=message.chat.id, message_id=msg_wait.message_id,
+                                      text="Arquivo não disponível ou acima de 20 MB.")
+                return
             downloaded_file = bot.download_file(file_info.file_path)
             
             analise = asyncio.run(analisar_arquivo_ia(downloaded_file, mime_type, origem="telegram", metadados=meta_telegram))
             bot.edit_message_text(chat_id=message.chat.id, message_id=msg_wait.message_id, text=analise, parse_mode="Markdown")
             
         except Exception as e:
-            registrar_log(f"Erro no Telegram ao analisar arquivo/foto: {e}", "ERRO")
+            registrar_log("Falha na análise de arquivo do Telegram.", "ERRO")
             bot.edit_message_text(chat_id=message.chat.id, message_id=msg_wait.message_id, text="Desculpe, não consegui analisar o arquivo. Tente enviar de novo.")
 
 if __name__ == '__main__' and TELEGRAM_TOKEN:

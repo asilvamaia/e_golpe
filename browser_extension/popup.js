@@ -115,8 +115,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         // O texto extraído já removeu as tags e negritos, fica bem melhor para a leitura de TTS.
         let plainTextSpeech = textClean.replace(/#/g, '');
 
-        // Adicionar quebras de linha em HTML
-        analysisTextEl.innerHTML = textClean.split('\n').join('<br>');
+        // Renderiza a resposta externa como texto, nunca como HTML.
+        analysisTextEl.textContent = textClean;
+        analysisTextEl.style.whiteSpace = 'pre-wrap';
 
         // Narrar Resultado se o toggle estiver ativo
         if (voiceToggle.checked && chrome.tts) {
