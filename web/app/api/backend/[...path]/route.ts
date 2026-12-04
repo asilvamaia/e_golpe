@@ -1,4 +1,7 @@
+import { randomUUID } from "node:crypto";
 import type { NextRequest } from "next/server";
+import { analysisFailure, normalizeAnalysisResponse } from "@/lib/analysis-response";
+import type { AnalysisFailure } from "@/lib/analysis-response";
 import { backendHeaders, backendUrl } from "@/lib/master-backend";
 import { noStoreJson, safeBackendResponse } from "@/lib/http-security";
 import { BodyTooLarge, JSON_LIMIT, UPLOAD_LIMIT, readJson, readLimitedBody, BodyReadTimeout } from "@/lib/request-body";
@@ -20,6 +23,19 @@ async function proxy(request: NextRequest, context: { params: Promise<{ path: st
   const headers = backendHeaders();
   const isUpload = joinedPath === "api/v1/analyze-file";
   const isPasswordCheck = joinedPath === "api/v1/check-password";
+  const isAnalysis = isUpload || joinedPath === "api/v1/analyze" || joinedPath === "api/v1/analyze-text";
+  const reference = isAnalysis ? randomUUID().replaceAll("-", "").slice(0, 16) : undefined;
+  const started = Date.now();
+  const upstreamTimeout = AbortSignal.timeout(isAnalysis ? 50_000 : 58_000);
+  function report(failure: AnalysisFailure, upstreamStatus?: number) {
+    if (failure.status >= 500) {
+      // Fixed allowlisted path and server-generated code only; no payload,
+      // credentials, URLs, upstream text, or client identifiers.
+      console.warn(JSON.stringify({ event: "analysis_gateway_failure", reference, route: joinedPath,
+        code: failure.code, upstreamStatus, durationMs: Date.now() - started }));
+    }
+    return noStoreJson({ detail: failure.detail, reference }, failure.status);
+  }
   try {
     let body: ArrayBuffer | string | undefined;
     if (!isRead) {
@@ -48,16 +64,23 @@ async function proxy(request: NextRequest, context: { params: Promise<{ path: st
 
     const target = new URL(backendUrl(joinedPath));
     if (isUpload) target.searchParams.set("source", "web_next");
+    if (reference) headers.set("x-egolpe-request-id", reference);
     const response = await fetch(target, {
-      method: request.method, headers, body, redirect: "error", cache: "no-store",
-      signal: AbortSignal.any([request.signal, AbortSignal.timeout(58_000)]),
+      method: request.method, headers, body, redirect: isAnalysis ? "manual" : "error", cache: "no-store",
+      signal: AbortSignal.any([request.signal, upstreamTimeout]),
     });
+    if (isAnalysis) {
+      const result = await normalizeAnalysisResponse(response);
+      if (!result.ok) return report(upstreamTimeout.aborted ? analysisFailure("timeout") : result, response.status);
+      return noStoreJson(result.data, response.status);
+    }
     return safeBackendResponse(response);
   } catch (error) {
     if (error instanceof BodyReadTimeout) return noStoreJson({ detail: "Tempo limite do envio excedido." }, 408);
     if (error instanceof BodyTooLarge) {
       return noStoreJson({ detail: "O envio excede o tamanho permitido." }, 413);
     }
+    if (isAnalysis) return report(analysisFailure(upstreamTimeout.aborted ? "timeout" : "transport"));
     return noStoreJson({ detail: "Serviço de análise temporariamente indisponível. Tente novamente em instantes." }, 502);
   }
 }

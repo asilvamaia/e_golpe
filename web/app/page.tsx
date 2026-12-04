@@ -137,10 +137,13 @@ export default function Home() {
         let message = "Não foi possível concluir a análise.";
         try {
           const errData = JSON.parse(text);
-          if (errData.detail) message = errData.detail;
+          if (typeof errData.detail === "string") message = errData.detail;
+          if (typeof errData.reference === "string" && /^[a-f0-9]{16}$/.test(errData.reference)) {
+            message += ` Código da tentativa: ${errData.reference}.`;
+          }
         } catch {
           if (response.status === 502 || response.status === 504) {
-            message = "O servidor de análise está reiniciando ou temporariamente indisponível. Tente novamente em instantes.";
+            message = "O serviço de análise está temporariamente indisponível. Nenhum resultado foi confirmado. Tente novamente em instantes.";
           }
         }
         throw new Error(message);
