@@ -1,19 +1,16 @@
 """Protótipo gratuito de análise probabilística de mídia sintética."""
 
 import hashlib
-import ipaddress
 import json
 import os
 import re
-import socket
 import tempfile
 import time
 from io import BytesIO
-from urllib.parse import urljoin, urlparse
 
 import google.generativeai as genai
-import requests
 from PIL import ExifTags, Image
+from safe_fetch import fetch_public, parse_public_url, resolve_public
 
 
 IMAGE_MIME_TYPES = {"image/jpeg", "image/png", "image/webp"}
@@ -24,74 +21,16 @@ MAX_REDIRECTS = 4
 
 
 def _validate_public_url(url: str) -> None:
-    parsed = urlparse(url)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        raise ValueError("Informe um endereço HTTP ou HTTPS válido.")
-    if parsed.username or parsed.password:
-        raise ValueError("URLs com usuário ou senha não são permitidas.")
-
-    try:
-        default_port = 443 if parsed.scheme == "https" else 80
-        addresses = {item[4][0] for item in socket.getaddrinfo(parsed.hostname, parsed.port or default_port)}
-    except socket.gaierror as exc:
-        raise ValueError("Não foi possível localizar o endereço informado.") from exc
-
-    for address in addresses:
-        ip = ipaddress.ip_address(address)
-        if not ip.is_global:
-            raise ValueError("O endereço informado não é público.")
+    _, host, port = parse_public_url(url)
+    resolve_public(host, port)
 
 
 def download_public_media(url: str) -> tuple[bytes, str, str]:
-    current_url = url.strip()
-    headers = {"User-Agent": "EGolpe-MediaVerifier/1.0", "Accept": "image/*,video/*"}
-
-    for _ in range(MAX_REDIRECTS + 1):
-        _validate_public_url(current_url)
-        response = requests.get(
-            current_url,
-            headers=headers,
-            stream=True,
-            timeout=(5, 20),
-            allow_redirects=False,
-        )
-        if response.status_code in {301, 302, 303, 307, 308}:
-            location = response.headers.get("location")
-            response.close()
-            if not location:
-                raise ValueError("O endereço redirecionou sem informar o destino.")
-            current_url = urljoin(current_url, location)
-            continue
-        if response.status_code >= 400:
-            response.close()
-            raise ValueError(f"A mídia não pôde ser baixada (HTTP {response.status_code}).")
-
-        mime_type = response.headers.get("content-type", "").split(";", 1)[0].lower()
-        if mime_type not in IMAGE_MIME_TYPES | VIDEO_MIME_TYPES:
-            response.close()
-            raise ValueError(
-                "O link precisa apontar diretamente para uma imagem ou vídeo público, não para uma página de rede social."
-            )
-
-        declared_size = int(response.headers.get("content-length", "0") or 0)
-        if declared_size > MAX_REMOTE_BYTES:
-            response.close()
-            raise ValueError("A mídia excede o limite de 20 MB deste protótipo.")
-
-        chunks = []
-        total = 0
-        for chunk in response.iter_content(64 * 1024):
-            if not chunk:
-                continue
-            total += len(chunk)
-            if total > MAX_REMOTE_BYTES:
-                response.close()
-                raise ValueError("A mídia excede o limite de 20 MB deste protótipo.")
-            chunks.append(chunk)
-        response.close()
-        return b"".join(chunks), mime_type, current_url
-
-    raise ValueError("O link realizou redirecionamentos demais.")
+    try:
+        return fetch_public(url.strip(), max_bytes=MAX_REMOTE_BYTES, max_redirects=MAX_REDIRECTS,
+                            timeout=25, allowed_types=IMAGE_MIME_TYPES | VIDEO_MIME_TYPES)
+    except OSError as exc:
+        raise ValueError("Não foi possível baixar a mídia.") from exc
 
 
 def inspect_image_metadata(data: bytes) -> dict:
@@ -113,7 +52,7 @@ def inspect_image_metadata(data: bytes) -> dict:
 def validate_image_bytes(data: bytes) -> None:
     try:
         with Image.open(BytesIO(data)) as image:
-            if image.format not in {"JPEG", "PNG", "WEBP"}:
+            if image.format not in {"JPEG", "PNG", "WEBP"} or image.width * image.height > 24_000_000:
                 raise ValueError
             image.verify()
     except Exception as exc:

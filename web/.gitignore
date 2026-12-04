@@ -3,3 +3,7 @@ node_modules/
 .env*
 !.env.example
 npm-debug.log*
+*.tsbuildinfo
+# Root ignores Python build libraries; this directory holds frontend source.
+!/lib/
+!/lib/**

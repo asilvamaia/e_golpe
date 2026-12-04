@@ -1,10 +1,15 @@
-import { NextRequest } from "next/server";
+import type { NextRequest } from "next/server";
 
 export const MASTER_COOKIE = "eg_master_session";
 
 export function backendUrl(path: string) {
-  const base = (process.env.API_BASE_URL ?? "https://ia-contra-fraude.fly.dev").replace(/\/$/, "");
-  return `${base}/${path.replace(/^\//, "")}`;
+  const base = new URL(process.env.API_BASE_URL ?? "https://api-fraude.servicos.ia.br");
+  if (base.username || base.password || base.search || base.hash || base.pathname !== "/" ||
+    (base.protocol !== "https:" && !(process.env.NODE_ENV !== "production" &&
+      base.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(base.hostname)))) {
+    throw new Error("API_BASE_URL deve ser a origem HTTPS do backend.");
+  }
+  return new URL(path.replace(/^\/+/, ""), base).toString();
 }
 
 export function backendHeaders(request?: NextRequest) {

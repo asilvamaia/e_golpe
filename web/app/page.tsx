@@ -1,6 +1,7 @@
 "use client";
 
 import { ChangeEvent, FormEvent, useEffect, useRef, useState } from "react";
+import { comparePasswordSuffix, localPasswordHash } from "@/lib/pwned-passwords";
 
 type Mode = "message" | "link" | "file" | "password";
 type Analysis = {
@@ -76,6 +77,8 @@ export default function Home() {
 
   function changeMode(nextMode: Mode) {
     setMode(nextMode);
+    setPassword("");
+    setShowPassword(false);
     setResult(null);
     setError("");
   }
@@ -83,7 +86,7 @@ export default function Home() {
   function selectFile(candidate?: File) {
     setError("");
     if (!candidate) return;
-    const allowed = candidate.type.startsWith("image/") || candidate.type === "application/pdf";
+    const allowed = ["image/png", "image/jpeg", "image/webp", "application/pdf"].includes(candidate.type);
     if (!allowed) return setError("Envie uma imagem PNG, JPG, WEBP ou um arquivo PDF.");
     if (candidate.size > 4 * 1024 * 1024) return setError("Nesta interface, o tamanho máximo do arquivo é 4 MB.");
     setFile(candidate);
@@ -102,13 +105,31 @@ export default function Home() {
         const form = new FormData();
         form.append("file", file);
         response = await fetch("/api/backend/api/v1/analyze-file?source=web_next", { method: "POST", body: form });
-      } else {
-        const endpoint = mode === "password" ? "check-password" : "analyze";
-        const body = mode === "password" ? { password } : { text, source: "web_next" };
-        response = await fetch(`/api/backend/api/v1/${endpoint}`, {
+      } else if (mode === "password") {
+        setPassword("");
+        setShowPassword(false);
+        const hash = await localPasswordHash(password);
+        response = await fetch("/api/backend/api/v1/check-password", {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify(body),
+          body: JSON.stringify({ prefix: hash.slice(0, 5) }),
+          cache: "no-store",
+        });
+        if (!response.ok) throw new Error("A consulta de vazamentos está indisponível. Nenhum resultado foi obtido.");
+        const breached = comparePasswordSuffix(await response.json(), hash.slice(5));
+        setResult({
+          breached,
+          level: breached ? "danger" : "neutral",
+          message: breached
+            ? "Esta senha apareceu em vazamentos conhecidos. Troque-a em todos os lugares onde foi usada."
+            : "Não houve correspondência na base consultada. Isso não garante que a senha seja segura.",
+        });
+        return;
+      } else {
+        response = await fetch("/api/backend/api/v1/analyze", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ text, source: "web_next" }),
         });
       }
       if (!response.ok) {
@@ -116,17 +137,19 @@ export default function Home() {
         let message = "Não foi possível concluir a análise.";
         try {
           const errData = JSON.parse(text);
-          if (errData.detail) message = errData.detail;
+          if (typeof errData.detail === "string") message = errData.detail;
+          if (typeof errData.reference === "string" && /^[a-f0-9]{16}$/.test(errData.reference)) {
+            message += ` Código da tentativa: ${errData.reference}.`;
+          }
         } catch {
           if (response.status === 502 || response.status === 504) {
-            message = "O servidor de análise está reiniciando ou temporariamente indisponível. Tente novamente em instantes.";
+            message = "O serviço de análise está temporariamente indisponível. Nenhum resultado foi confirmado. Tente novamente em instantes.";
           }
         }
         throw new Error(message);
       }
       const data = await response.json();
       setResult(data);
-      if (mode === "password") setPassword("");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Erro inesperado. Tente novamente.");
     } finally {
@@ -143,7 +166,7 @@ export default function Home() {
     document.querySelector("#verificador")?.scrollIntoView({ behavior: "smooth" });
   }
 
-  const resultLevel = result?.breached ? "danger" : result?.level || "safe";
+  const resultLevel = result?.breached ? "danger" : result?.level || "neutral";
   const resultTitle = result?.breached === true
     ? "Senha encontrada em vazamentos"
     : result?.breached === false
@@ -155,7 +178,8 @@ export default function Home() {
           : result?.verdict === "SEGURO"
             ? "Baixo risco identificado"
             : "Análise concluída";
-  const resultScore = Math.max(0, Math.min(100, result?.score ?? (result?.breached ? 10 : 100)));
+  const resultScore = typeof result?.score === "number" && Number.isFinite(result.score) ?
+    Math.max(0, Math.min(100, result.score)) : null;
   const resultText = result?.message || cleanAnalysis(result?.analysis);
 
   return (
@@ -243,10 +267,10 @@ export default function Home() {
                 <div className="password-block">
                   <label className="field-label" htmlFor="password-check">DIGITE A SENHA PARA CONSULTA</label>
                   <div className="password-field">
-                    <input id="password-check" type={showPassword ? "text" : "password"} value={password} onChange={(event) => setPassword(event.target.value)} placeholder="Sua senha não será armazenada" autoComplete="off" autoFocus />
+                    <input id="password-check" type={showPassword ? "text" : "password"} value={password} onChange={(event) => setPassword(event.target.value)} placeholder="Sua senha não será armazenada" autoComplete="off" maxLength={1024} autoFocus />
                     <button type="button" onClick={() => setShowPassword((current) => !current)} aria-label={showPassword ? "Ocultar senha" : "Mostrar senha"}>{showPassword ? "Ocultar" : "Mostrar"}</button>
                   </div>
-                  <p className="privacy-note"><span aria-hidden="true">◆</span> A consulta externa usa somente uma parte irreversível do hash da senha.</p>
+                  <p className="privacy-note"><span aria-hidden="true">◆</span> O hash é calculado no seu navegador. Apenas os cinco primeiros caracteres vão para a consulta; a senha não sai do dispositivo.</p>
                 </div>
               )}
 
@@ -263,13 +287,15 @@ export default function Home() {
           <section ref={resultRef} className={`result-card ${resultLevel}`} id="resultado" aria-live="polite" tabIndex={-1}>
             <div className="result-summary">
               <span className="result-label">RESULTADO DA VERIFICAÇÃO</span>
-              <div className="score-ring" style={{ "--score": `${resultScore * 3.6}deg` } as React.CSSProperties} aria-label={`Pontuação de segurança: ${resultScore} de 100`}>
-                <div><strong>{resultScore}</strong><small>de 100</small></div>
-              </div>
-              <span className="score-caption">Pontuação de segurança</span>
+              {resultScore !== null && <>
+                <div className="score-ring" style={{ "--score": `${resultScore * 3.6}deg` } as React.CSSProperties} aria-label={`Pontuação de segurança: ${resultScore} de 100`}>
+                  <div><strong>{resultScore}</strong><small>de 100</small></div>
+                </div>
+                <span className="score-caption">Pontuação de segurança</span>
+              </>}
             </div>
             <div className="result-content">
-              <span className="result-status">{result?.icon || (resultLevel === "danger" ? "🚨" : resultLevel === "warning" ? "⚠️" : "✅")} {result?.verdict || (result?.breached ? "ALERTA" : "CONCLUÍDO")}</span>
+              <span className="result-status">{result?.icon || (resultLevel === "danger" ? "🚨" : resultLevel === "warning" ? "⚠️" : resultLevel === "safe" ? "✅" : "ℹ️")} {result?.verdict || (result?.breached ? "ALERTA" : "CONCLUÍDO")}</span>
               <h2>{resultTitle}</h2>
               {result.cached && <span className="cache-badge">Resultado verificado anteriormente</span>}
               <div className="analysis-text">{resultText}</div>

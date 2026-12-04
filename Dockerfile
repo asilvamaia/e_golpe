@@ -1,26 +1,28 @@
-# Usa uma imagem leve do Python
-FROM python:3.10-slim
+# Python runtime; rebuild regularly to receive base-image and Debian updates.
+FROM python:3.12-slim-bookworm
 
-# Instala o comando 'whois' do sistema e o Nginx
-RUN apt-get update && apt-get install -y whois nginx && rm -rf /var/lib/apt/lists/*
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
 
-# Copia a configuração do Nginx para unificar a API e o Streamlit
-COPY nginx.conf /etc/nginx/sites-available/default
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates libcap2-bin nginx tini whois \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 egolpe \
+    && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin egolpe \
+    && install -d -o egolpe -g egolpe -m 0700 /data \
+    && setcap 'cap_net_bind_service=+ep' /usr/sbin/nginx
 
-# Cria a pasta do app
 WORKDIR /app
+COPY requirements.txt ./
+RUN python -m pip install --no-cache-dir --require-hashes -r requirements.txt \
+    && python -m pip check
 
-# Copia os arquivos da sua pasta para o servidor
-COPY . .
+# Only the backend runtime files belong in the image; no datasets, exports, or secrets.
+COPY main.py core.py safe_fetch.py media_authenticity.py telegram_bot.py nginx.conf start.sh ./
+COPY database/*.py ./database/
 
-# Instala as bibliotecas do Python
-RUN pip install --no-cache-dir -r requirements.txt
-
-# Permissão de execução para o script de inicialização unificado
-RUN chmod +x /app/start.sh
-
-# Expõe as portas do Nginx
+USER 10001:10001
 EXPOSE 80 8080
-
-# Comando para iniciar todos os serviços unificados (FastAPI + Streamlit + Telegram Bot + Nginx)
+ENTRYPOINT ["/usr/bin/tini", "-g", "--"]
 CMD ["bash", "/app/start.sh"]

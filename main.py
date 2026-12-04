@@ -1,21 +1,28 @@
 from fastapi import FastAPI, HTTPException, Security, Depends, File, Form, UploadFile, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import StreamingResponse, JSONResponse, Response
+from fastapi.exceptions import RequestValidationError
+from starlette.datastructures import Headers
+from sqlalchemy import text
 from fastapi.security.api_key import APIKeyHeader
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 import whois
 from email_validator import validate_email, EmailNotValidError
 import os
 import secrets
-import base64
 import hashlib
 import hmac
 import io
+import ipaddress
+import re
+
+import httpx
+from PIL import Image
 import json
 import zipfile
 import asyncio
 import time
-from typing import Optional, List, Dict, Any
+from typing import Optional, Any
 from dotenv import load_dotenv
 
 from core import (
@@ -24,19 +31,17 @@ from core import (
     analisar_com_ia, 
     analisar_texto_ia,
     analisar_arquivo_ia,
-    checar_senha_vazada,
     extrair_url,
     desencurtar_link,
     validar_seguranca_url,
     extrair_veredito_e_score,
     limpar_dominio,
-    checar_dominio_whitelist,
     checar_dominio_blacklist,
     salvar_feedback,
     registrar_log
 )
 from database.db import SessionLocal
-from database.models import DatasetItem, Feedback, Usuario, DomainList
+from database.models import DatasetItem, Feedback, Usuario, DomainList, MasterSession, SecurityRateBucket
 from media_authenticity import (
     IMAGE_MIME_TYPES,
     MAX_IMAGE_UPLOAD_BYTES,
@@ -50,30 +55,83 @@ load_dotenv()
 API_KEY_NAME = "x-api-key"
 api_key_header = APIKeyHeader(name=API_KEY_NAME, auto_error=False)
 
-def get_api_key(api_key_header: Optional[str] = Security(api_key_header)):
-    expected_api_key = os.environ.get("API_KEY_SECRET")
-    expected_api_key = expected_api_key.strip() if expected_api_key else None
-    
-    # A ativação é explícita para não interromper clientes antigos durante a migração.
-    # Em produção, configure REQUIRE_API_KEY=true e API_KEY_SECRET.
-    if not expected_api_key:
-        if os.environ.get("REQUIRE_API_KEY", "false").lower() == "true":
+def get_api_key(request: Request, api_key_header: Optional[str] = Security(api_key_header)):
+    expected = os.getenv("API_KEY_SECRET", "").strip()
+    dev_bypass = (
+        os.getenv("APP_ENV", "production").lower() in {"development", "test"}
+        and os.getenv("REQUIRE_API_KEY", "true").lower() == "false"
+    )
+    if not expected:
+        if not dev_bypass:
             raise HTTPException(status_code=503, detail="API não configurada com segurança.")
         return True
-    
-    if api_key_header and secrets.compare_digest(api_key_header.strip(), expected_api_key):
-        return api_key_header
-        
-    raise HTTPException(
-        status_code=403, 
-        detail="Acesso Negado: Chave de API (x-api-key) ausente ou inválida."
-    )
+    if not api_key_header or not secrets.compare_digest(
+        api_key_header.strip().encode(), expected.encode()
+    ):
+        raise HTTPException(status_code=403, detail="Chave de API ausente ou inválida.")
+    if request.url.path in {"/api/v1/analyze", "/api/v1/analyze-text", "/api/v1/analyze-file",
+                            "/api/v1/check-password", "/api/v1/feedback", "/check-domain", "/check-email"}:
+        _consume_rate_budget("public", _client_host(request), expected.encode(), 60, 120)
+    return True
 
 app = FastAPI(
     title="É Golpe? - IA Contra Fraude API", 
     description="API para detecção de fraudes, verificação de segurança, OCR de prints e checagem de vazamentos.",
     version="2.0.0"
 )
+
+MAX_PUBLIC_UPLOAD_BYTES = 20 * 1024 * 1024
+MAX_FORM_OVERHEAD = 64 * 1024
+
+
+class RequestBodyLimit:
+    """Cap inbound bodies even when Content-Length is absent or inaccurate."""
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["method"] not in {"POST", "PUT", "PATCH", "DELETE"}:
+            return await self.app(scope, receive, send)
+        path = scope["path"]
+        default_limit = 96 * 1024
+        limit = {
+            "/api/v1/analyze-file": MAX_PUBLIC_UPLOAD_BYTES + MAX_FORM_OVERHEAD,
+            "/api/v1/master/media-authenticity": MAX_IMAGE_UPLOAD_BYTES + MAX_FORM_OVERHEAD,
+        }.get(path, default_limit)
+        claimed = Headers(scope=scope).get("content-length")
+        if claimed is not None and (not claimed.isascii() or not claimed.isdigit() or len(claimed) > 10):
+            return await JSONResponse({"detail": "Tamanho inválido."}, status_code=400)(scope, receive, send)
+        if claimed is not None and int(claimed) > limit:
+            return await JSONResponse({"detail": "Corpo da requisição excede o limite."}, status_code=413)(scope, receive, send)
+        size = 0
+
+        async def limited_receive():
+            nonlocal size
+            message = await receive()
+            size += len(message.get("body", b""))
+            if size > limit:
+                raise HTTPException(status_code=413, detail="Corpo da requisição excede o limite.")
+            return message
+
+        await self.app(scope, limited_receive, send)
+
+
+@app.middleware("http")
+async def prevent_sensitive_caching(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith("/api/v1/") or request.url.path in {"/check-email", "/check-domain"}:
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+app.add_middleware(RequestBodyLimit)
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_request(_request: Request, _error: RequestValidationError):
+    # Never include echoed request bodies, especially old clients sending passwords.
+    return JSONResponse({"detail": "Dados da requisição inválidos."}, status_code=422)
+
 
 cors_origins = [
     origin.strip()
@@ -98,25 +156,26 @@ app.add_middleware(
 # --- Modelos de Dados ---
 class AnalyzeRequest(BaseModel):
     text: str = Field(..., min_length=1, max_length=8000, description="Link ou texto de mensagem a ser analisado")
-    source: Optional[str] = Field("web", description="Origem da requisição (web, extension, api)")
+    source: Optional[str] = Field("web", max_length=40, description="Origem da requisição (web, extension, api)")
 
 class AnalyzeTextRequest(BaseModel):
     text: str = Field(..., min_length=1, max_length=8000, description="Texto da mensagem suspeita (SMS, WhatsApp, e-mail)")
-    source: Optional[str] = Field("web", description="Origem da requisição")
+    source: Optional[str] = Field("web", max_length=40, description="Origem da requisição")
 
 class EmailRequest(BaseModel):
-    email: str
+    email: str = Field(..., min_length=3, max_length=254)
 
 class DomainRequest(BaseModel):
-    domain: str
+    domain: str = Field(..., min_length=3, max_length=253, pattern=r"^[A-Za-z0-9.-]+$")
 
 class PasswordCheckRequest(BaseModel):
-    password: str = Field(..., min_length=1, max_length=1024, description="Senha a ser verificada no Have I Been Pwned")
+    model_config = ConfigDict(extra='forbid')
+    prefix: str = Field(..., pattern=r"^[0-9A-F]{5}$")
 
 class FeedbackRequest(BaseModel):
-    input_usuario: str
-    output_ia: str
-    avaliacao: str = Field(..., description="Gostei, NaoGostei, ou detalhe")
+    input_usuario: str = Field(..., max_length=8000)
+    output_ia: str = Field(..., max_length=16000)
+    avaliacao: str = Field(..., max_length=64, description="Gostei, NaoGostei, ou detalhe")
 
 class MasterLoginRequest(BaseModel):
     password: str = Field(..., min_length=1, max_length=256)
@@ -127,53 +186,97 @@ class MasterDomainRequest(BaseModel):
 
 MASTER_COOKIE_HEADER = "x-master-session"
 master_session_header = APIKeyHeader(name=MASTER_COOKIE_HEADER, auto_error=False)
-_login_attempts: Dict[str, List[float]] = {}
+MASTER_SESSION_TTL = 8 * 60 * 60
+
+
+def _client_host(request: Request) -> str:
+    # Only the trusted ASGI server/proxy can set request.client. Do not consume
+    # arbitrary HTTP headers here. An unknown peer shares a conservative bucket.
+    try:
+        return str(ipaddress.ip_address(request.client.host)) if request.client else "unknown"
+    except ValueError:
+        return "unknown"
+
 
 def _master_secret() -> bytes:
-    value = os.environ.get("ADMIN_SESSION_SECRET") or os.environ.get("API_KEY_SECRET")
-    if not value or len(value) < 24:
+    value = os.getenv("ADMIN_SESSION_SECRET", "").strip().encode()
+    api_key = os.getenv("API_KEY_SECRET", "").strip().encode()
+    if len(value) < 32 or (api_key and secrets.compare_digest(value, api_key)):
         raise HTTPException(status_code=503, detail="Acesso administrativo não configurado.")
-    return value.encode("utf-8")
+    return value
 
-def _b64url(data: bytes) -> str:
-    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+def _operation_digest(scope: str, identity: str, key: bytes) -> str:
+    return hmac.new(key, f"{scope}:{identity}".encode(), hashlib.sha256).hexdigest()
+
+
+def _consume_rate_budget(scope: str, identity: str, secret: bytes, window: int, maximum: int):
+    now = int(time.time())
+    epoch = now - now % window
+    key = _operation_digest(scope, identity, secret)
+    try:
+        with SessionLocal.begin() as db:
+            # Shared and atomic in PostgreSQL and supported SQLite versions.
+            # If persistence is unavailable the protected action fails closed.
+            changed = db.execute(text("""
+                INSERT INTO security_rate_buckets (bucket_key, bucket_epoch, attempts)
+                VALUES (:key, :epoch, 1)
+                ON CONFLICT (bucket_key, bucket_epoch) DO UPDATE
+                SET attempts = security_rate_buckets.attempts + 1
+                WHERE security_rate_buckets.attempts < :maximum
+            """), {"key": key, "epoch": epoch, "maximum": maximum}).rowcount
+            if secrets.randbelow(256) == 0:
+                db.query(SecurityRateBucket).filter(SecurityRateBucket.bucket_epoch < now - 3600).delete()
+        if not changed:
+            raise HTTPException(
+                status_code=429, detail="Muitas requisições. Tente novamente mais tarde.",
+                headers={"Retry-After": str(epoch + window - now)},
+            )
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=503, detail="Proteção de acesso indisponível.")
+
 
 def _issue_master_session() -> str:
-    payload = {"exp": int(time.time()) + 8 * 60 * 60, "nonce": secrets.token_urlsafe(16)}
-    encoded = _b64url(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
-    signature = _b64url(hmac.new(_master_secret(), encoded.encode("ascii"), hashlib.sha256).digest())
-    return f"{encoded}.{signature}"
-
-def require_master_session(token: Optional[str] = Security(master_session_header)):
-    if not token or "." not in token:
-        raise HTTPException(status_code=401, detail="Sessão administrativa necessária.")
-    encoded, signature = token.rsplit(".", 1)
-    expected = _b64url(hmac.new(_master_secret(), encoded.encode("ascii"), hashlib.sha256).digest())
-    if not secrets.compare_digest(signature, expected):
-        raise HTTPException(status_code=401, detail="Sessão inválida.")
+    key = _master_secret()
+    token = secrets.token_urlsafe(32)
+    expires = int(time.time()) + MASTER_SESSION_TTL
     try:
-        padding = "=" * (-len(encoded) % 4)
-        payload = json.loads(base64.urlsafe_b64decode(encoded + padding))
-        if int(payload.get("exp", 0)) <= int(time.time()):
-            raise ValueError("expired")
+        with SessionLocal.begin() as db:
+            db.query(MasterSession).filter(MasterSession.expires_at_epoch <= int(time.time())).delete()
+            db.add(MasterSession(token_digest=_operation_digest("session", token, key), expires_at_epoch=expires))
     except Exception:
-        raise HTTPException(status_code=401, detail="Sessão expirada.")
-    return True
+        raise HTTPException(status_code=503, detail="Acesso administrativo indisponível.")
+    return token
+
+
+def require_master_session(token: Optional[str] = Security(master_session_header)) -> str:
+    if not token or not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
+        raise HTTPException(status_code=401, detail="Sessão administrativa necessária.")
+    digest = _operation_digest("session", token, _master_secret())
+    try:
+        with SessionLocal() as db:
+            session = db.get(MasterSession, digest)
+            valid = session is not None and session.expires_at_epoch > int(time.time())
+    except Exception:
+        raise HTTPException(status_code=503, detail="Acesso administrativo indisponível.")
+    if not valid:
+        raise HTTPException(status_code=401, detail="Sessão inválida ou expirada.")
+    return digest
+
 
 def _verify_master_password(password: str) -> bool:
-    password_hash = (os.environ.get("ADMIN_PASS_HASH") or "").strip()
-    if password_hash:
-        try:
-            import bcrypt
-            return bcrypt.checkpw(password.encode("utf-8"), password_hash.encode("utf-8"))
-        except Exception:
-            return False
-
-    # Compatibilidade com a senha legada: permanece somente no ambiente do servidor.
-    legacy_password = os.environ.get("ADMIN_PASS_FALLBACK")
-    if not legacy_password:
+    password_hash = os.getenv("ADMIN_PASS_HASH", "").strip()
+    if not password_hash:
+        raise HTTPException(status_code=503, detail="Acesso administrativo não configurado.")
+    try:
+        import bcrypt
+        encoded = password.encode()
+        return len(encoded) <= 72 and bcrypt.checkpw(encoded, password_hash.encode())
+    except (ValueError, TypeError):
         return False
-    return secrets.compare_digest(password, legacy_password)
+
 
 def _serialize_datetime(value):
     return value.isoformat() if value else None
@@ -213,12 +316,12 @@ async def analyze_content(data: AnalyzeRequest, api_key: Any = Depends(get_api_k
             url = "http://" + url
 
         # 1. Trata URL com protecao preventiva contra SSRF
-        seguro_tecnico_ini, motivo_ini, url_ini_validada = validar_seguranca_url(url)
+        seguro_tecnico_ini, motivo_ini, url_ini_validada = await asyncio.to_thread(validar_seguranca_url, url)
         if not seguro_tecnico_ini:
             if "DNS_FAIL" in (motivo_ini or ""):
                 fallback_block = f"**Veredito:** :orange[**SITE OFFLINE**]\n\n🛡️ **Nível de Segurança:** 0/100\n\n**Análise:** Não foi possível conectar ao endereço informado ({url}). O domínio pode não existir, o servidor está desligado ou o site foi desativado.\n\n**Ação:** Tenha cautela redobrada caso tenha recebido este endereço em mensagens suspeitas."
             else:
-                fallback_block = f"**Veredito:** :red[**PERIGO (BLOQUEADO)**]\n\n🛡️ **Nível de Segurança:** 0/100\n\n**Análise:** O endereço fornecido foi bloqueado por segurança técnica ({motivo_ini}).\n\n**Ação:** NÃO ACESSE este endereço."
+                fallback_block = "**Veredito:** :red[**PERIGO (BLOQUEADO)**]\n\n🛡️ **Nível de Segurança:** 0/100\n\n**Análise:** O endereço fornecido foi bloqueado por segurança técnica.\n\n**Ação:** NÃO ACESSE este endereço."
             info = extrair_veredito_e_score(fallback_block)
             return {
                 "status": "success",
@@ -233,14 +336,14 @@ async def analyze_content(data: AnalyzeRequest, api_key: Any = Depends(get_api_k
                 "analysis": fallback_block
             }
 
-        url_final, foi_desencurtado = desencurtar_link(url_ini_validada)
-        seguro_tecnico, motivo, url_validada = validar_seguranca_url(url_final)
+        url_final, _redirected = await asyncio.to_thread(desencurtar_link, url_ini_validada)
+        seguro_tecnico, motivo, url_validada = await asyncio.to_thread(validar_seguranca_url, url_final)
         
         if not seguro_tecnico:
             if "DNS_FAIL" in (motivo or ""):
                 fallback_block = f"**Veredito:** :orange[**SITE OFFLINE**]\n\n🛡️ **Nível de Segurança:** 0/100\n\n**Análise:** Não foi possível conectar ao endereço de destino ({url_final}). O site pode estar temporariamente fora do ar ou ter sido desativado.\n\n**Ação:** Tenha cautela redobrada."
             else:
-                fallback_block = f"**Veredito:** :red[**PERIGO (BLOQUEADO)**]\n\n🛡️ **Nível de Segurança:** 0/100\n\n**Análise:** O endereço fornecido foi bloqueado por segurança técnica ({motivo}).\n\n**Ação:** NÃO ACESSE este endereço."
+                fallback_block = "**Veredito:** :red[**PERIGO (BLOQUEADO)**]\n\n🛡️ **Nível de Segurança:** 0/100\n\n**Análise:** O endereço fornecido foi bloqueado por segurança técnica.\n\n**Ação:** NÃO ACESSE este endereço."
             info = extrair_veredito_e_score(fallback_block)
             return {
                 "status": "success",
@@ -259,7 +362,7 @@ async def analyze_content(data: AnalyzeRequest, api_key: Any = Depends(get_api_k
         domain_clean = limpar_dominio(url_final)
 
         # 2. Check imediato de Blacklist
-        if checar_dominio_blacklist(domain_clean):
+        if await asyncio.to_thread(checar_dominio_blacklist, domain_clean):
             analysis_text = f"**Veredito:** :red[**GOLPE**]\n\n🛡️ **Nível de Segurança:** 0/100\n\n**Análise:**\nEste domínio ({domain_clean}) foi identificado no banco de dados de ameaças ativas e sites maliciosos.\n\n**Ação:**\n- 🚫 NÃO ACESSE este site.\n- Bloqueie o remetente."
             info = extrair_veredito_e_score(analysis_text)
             return {
@@ -275,25 +378,8 @@ async def analyze_content(data: AnalyzeRequest, api_key: Any = Depends(get_api_k
                 "analysis": analysis_text
             }
 
-        # 3. Check imediato de Whitelist (Domínio Oficial / Verificado)
-        if checar_dominio_whitelist(domain_clean):
-            analysis_text = f"**Veredito:** :green[**SEGURO**]\n\n🛡️ **Nível de Segurança:** 100/100\n\n**Análise:**\nO site `{domain_clean}` é um domínio oficial e verificado na nossa base de confiança.\n\n**Ação:**\nVocê pode navegar com tranquilidade."
-            info = extrair_veredito_e_score(analysis_text)
-            return {
-                "status": "success",
-                "cached": False,
-                "type": "url",
-                "url": url,
-                "resolved_url": url_final,
-                "verdict": info["veredito"],
-                "score": info["score"],
-                "level": info["nivel"],
-                "icon": info["icone"],
-                "analysis": analysis_text
-            }
-        
         try:
-            cache_analise, _ = checar_cache_analise(url_final)
+            cache_analise, _ = await asyncio.to_thread(checar_cache_analise, url_final)
             if cache_analise:
                 info = extrair_veredito_e_score(cache_analise)
                 return {
@@ -326,12 +412,12 @@ async def analyze_content(data: AnalyzeRequest, api_key: Any = Depends(get_api_k
                 "analysis": analise
             }
         except Exception as e:
-            registrar_log(f"Erro na análise de URL da API: {e}", "ERRO")
-            raise HTTPException(status_code=500, detail=f"Erro interno na análise da URL: {str(e)}")
+            registrar_log("Erro na análise de URL da API.", "ERRO")
+            raise HTTPException(status_code=500, detail="Erro interno na análise da URL.")
     else:
         # 2. Trata Texto Puro (SMS, WhatsApp, etc)
         try:
-            cache_analise, _ = checar_cache_analise(texto)
+            cache_analise, _ = await asyncio.to_thread(checar_cache_analise, texto)
             if cache_analise:
                 info = extrair_veredito_e_score(cache_analise)
                 return {
@@ -359,8 +445,8 @@ async def analyze_content(data: AnalyzeRequest, api_key: Any = Depends(get_api_k
                 "analysis": analise
             }
         except Exception as e:
-            registrar_log(f"Erro na análise de texto da API: {e}", "ERRO")
-            raise HTTPException(status_code=500, detail=f"Erro interno na análise do texto: {str(e)}")
+            registrar_log("Erro na análise de texto da API.", "ERRO")
+            raise HTTPException(status_code=500, detail="Erro interno na análise do texto.")
 
 # --- Rota Específica para Texto / SMS ---
 
@@ -375,7 +461,7 @@ async def analyze_text(data: AnalyzeTextRequest, api_key: Any = Depends(get_api_
         
     meta = {"origem": data.source or "API (Texto)"}
     try:
-        cache_analise, _ = checar_cache_analise(texto)
+        cache_analise, _ = await asyncio.to_thread(checar_cache_analise, texto)
         if cache_analise:
             info = extrair_veredito_e_score(cache_analise)
             return {
@@ -400,69 +486,77 @@ async def analyze_text(data: AnalyzeTextRequest, api_key: Any = Depends(get_api_
             "analysis": analise
         }
     except Exception as e:
-        registrar_log(f"Erro analyze-text API: {e}", "ERRO")
-        raise HTTPException(status_code=500, detail=f"Erro ao analisar mensagem: {str(e)}")
+        registrar_log("Erro analyze-text API.", "ERRO")
+        raise HTTPException(status_code=500, detail="Erro ao analisar mensagem.")
 
 # --- Rota para Upload de Imagens (OCR) e PDFs Jurídicos ---
+
+def _validate_public_upload(data: bytes, mime_type: str):
+    if mime_type == "application/pdf":
+        if not data.startswith(b"%PDF-"):
+            raise HTTPException(status_code=415, detail="O conteúdo não é um PDF válido.")
+        return
+    expected = {"image/jpeg": "JPEG", "image/png": "PNG", "image/webp": "WEBP"}.get(mime_type)
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            if image.format != expected or image.width * image.height > 25_000_000:
+                raise ValueError
+            image.verify()
+    except Exception:
+        raise HTTPException(status_code=415, detail="Imagem inválida ou acima do limite de resolução.")
+
 
 @app.post("/api/v1/analyze-file")
 async def analyze_file(
     file: UploadFile = File(...),
-    source: Optional[str] = Query("web"),
+    source: Optional[str] = Query("web", max_length=40),
     api_key: Any = Depends(get_api_key)
 ):
-    """
-    Analisa imagens (prints de tela, fotos de comprovantes) e PDFs de documentos suspeitos com Visão Computacional / OCR.
-    """
-    # Validação do tipo de arquivo
-    mime_type = file.content_type or "image/jpeg"
-    if not (mime_type.startswith("image/") or mime_type == "application/pdf"):
-        raise HTTPException(status_code=400, detail="Formato não suportado. Envie uma imagem (PNG, JPG, WEBP) ou PDF.")
-        
-    # Limita tamanho do arquivo em memória (20MB)
-    max_size = 20 * 1024 * 1024
-    file_bytes = await file.read()
-    if len(file_bytes) > max_size:
-        raise HTTPException(status_code=400, detail="Arquivo excede o limite máximo permitido de 20MB.")
-        
-    meta = {"origem": source or "API (Arquivo)", "filename": file.filename}
+    mime_type = (file.content_type or "").split(";", 1)[0].lower()
+    if mime_type not in IMAGE_MIME_TYPES | {"application/pdf"}:
+        raise HTTPException(status_code=415, detail="Envie uma imagem PNG, JPG, WEBP ou um PDF.")
+    file_bytes = await file.read(MAX_PUBLIC_UPLOAD_BYTES + 1)
+    if len(file_bytes) > MAX_PUBLIC_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Arquivo excede o limite de 20 MB.")
+    await asyncio.to_thread(_validate_public_upload, file_bytes, mime_type)
     try:
-        analise = await analisar_arquivo_ia(file_bytes, mime_type, origem="api", metadados=meta)
+        analise = await analisar_arquivo_ia(file_bytes, mime_type, origem="api", metadados={"origem": source or "API"})
         info = extrair_veredito_e_score(analise)
-        return {
-            "status": "success",
-            "filename": file.filename,
-            "mime_type": mime_type,
-            "verdict": info["veredito"],
-            "score": info["score"],
-            "level": info["nivel"],
-            "icon": info["icone"],
-            "analysis": analise
-        }
-    except Exception as e:
-        registrar_log(f"Erro analyze-file API: {e}", "ERRO")
-        raise HTTPException(status_code=500, detail=f"Falha no processamento do arquivo: {str(e)}")
+        return {"status": "success", "mime_type": mime_type, "verdict": info["veredito"],
+                "score": info["score"], "level": info["nivel"], "icon": info["icone"], "analysis": analise}
+    except Exception:
+        registrar_log("Falha no processamento de arquivo pela API.", "ERRO")
+        raise HTTPException(status_code=500, detail="Falha no processamento do arquivo.")
+
 
 # --- Verificação de Vazamento de Senhas (Have I Been Pwned) ---
 
+async def _password_range(prefix: str) -> str:
+    records = bytearray()
+    async with httpx.AsyncClient(timeout=8, follow_redirects=False, trust_env=False) as client:
+        async with client.stream("GET", f"https://api.pwnedpasswords.com/range/{prefix}", headers={
+            "Add-Padding": "true", "User-Agent": "EGolpe-PwnedPasswords",
+        }) as result:
+            result.raise_for_status()
+            async for chunk in result.aiter_bytes():
+                if len(records) + len(chunk) > 1024 * 1024:
+                    raise ValueError("Unexpected upstream response size")
+                records.extend(chunk)
+    suffixes = records.decode("ascii").splitlines()
+    if not suffixes or any(not re.fullmatch(r"[0-9A-F]{35}:[0-9]{1,15}", line) for line in suffixes):
+        raise ValueError("Unexpected upstream range format")
+    return "\n".join(suffixes)
+
+
 @app.post("/api/v1/check-password")
 async def check_password_leak(data: PasswordCheckRequest, api_key: Any = Depends(get_api_key)):
-    """
-    Verifica se uma senha foi exposta em vazamentos mundiais usando k-anonymity (pyhibp).
-    """
-    if not data.password:
-        raise HTTPException(status_code=400, detail="Senha não informada.")
-        
+    """The browser sends a hash prefix only and compares returned suffixes locally."""
     try:
-        is_breached = await checar_senha_vazada(data.password)
-        return {
-            "status": "success",
-            "breached": is_breached,
-            "message": "⚠️ Senha encontrada em vazamentos de dados conhecidos! Altere imediatamente." if is_breached else "✅ Senha não encontrada nos principais vazamentos públicos."
-        }
-    except Exception as e:
-        registrar_log(f"Erro check-password API: {e}", "ERRO")
-        raise HTTPException(status_code=500, detail=f"Erro ao consultar base de vazamentos: {str(e)}")
+        suffixes = await asyncio.wait_for(_password_range(data.prefix), timeout=10)
+    except (ValueError, httpx.HTTPError, asyncio.TimeoutError):
+        raise HTTPException(status_code=503, detail="Consulta indisponível; resultado inconclusivo.")
+    return JSONResponse({"status": "success", "suffixes": suffixes}, headers={"Cache-Control": "no-store"})
+
 
 # --- Validação de E-mail e Domínio ---
 
@@ -479,7 +573,7 @@ def check_email(data: EmailRequest, api_key: Any = Depends(get_api_key)):
             "domain": valid.domain
         }
     except EmailNotValidError as e:
-        return {"status": "invalid", "reason": str(e)}
+        return {"status": "invalid", "reason": "E-mail inválido ou domínio indisponível."}
 
 @app.post("/check-domain")
 def check_domain(data: DomainRequest, api_key: Any = Depends(get_api_key)):
@@ -495,7 +589,7 @@ def check_domain(data: DomainRequest, api_key: Any = Depends(get_api_key)):
             "expiration_date": domain_info.expiration_date
         }
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Erro ao consultar domínio: {str(e)}")
+        raise HTTPException(status_code=400, detail="Erro ao consultar domínio.")
 
 # --- Feedback e Estatísticas do Sistema ---
 
@@ -505,7 +599,7 @@ def submit_feedback(data: FeedbackRequest, api_key: Any = Depends(get_api_key)):
         salvar_feedback(data.input_usuario, data.output_ia, data.avaliacao)
         return {"status": "success", "message": "Feedback registrado com sucesso!"}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Erro ao registrar feedback: {str(e)}")
+        raise HTTPException(status_code=503, detail="Não foi possível registrar o feedback.")
 
 @app.get("/api/v1/stats")
 def get_stats(api_key: Any = Depends(get_api_key)):
@@ -522,12 +616,7 @@ def get_stats(api_key: Any = Depends(get_api_key)):
             "status": "operacional"
         }
     except Exception as e:
-        return {
-            "total_analises": 0,
-            "total_usuarios": 0,
-            "total_feedbacks": 0,
-            "erro": str(e)
-        }
+        raise HTTPException(status_code=503, detail="Estatísticas indisponíveis.")
     finally:
         db.close()
 
@@ -535,18 +624,26 @@ def get_stats(api_key: Any = Depends(get_api_key)):
 
 @app.post("/api/v1/master/login")
 def master_login(data: MasterLoginRequest, request: Request, api_key: Any = Depends(get_api_key)):
-    client = request.client.host if request.client else "unknown"
-    now = time.time()
-    attempts = [stamp for stamp in _login_attempts.get(client, []) if now - stamp < 15 * 60]
-    if len(attempts) >= 5:
-        raise HTTPException(status_code=429, detail="Muitas tentativas. Aguarde 15 minutos.")
+    key = _master_secret()
+    _consume_rate_budget("login-global", "all", key, 15 * 60, 30)
+    _consume_rate_budget("login-client", _client_host(request), key, 15 * 60, 5)
     if not _verify_master_password(data.password):
-        attempts.append(now)
-        _login_attempts[client] = attempts
-        time.sleep(0.6)
         raise HTTPException(status_code=401, detail="Credenciais inválidas.")
-    _login_attempts.pop(client, None)
-    return {"status": "authenticated", "token": _issue_master_session(), "expires_in": 8 * 60 * 60}
+    return JSONResponse(
+        {"status": "authenticated", "token": _issue_master_session(), "expires_in": MASTER_SESSION_TTL},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.post("/api/v1/master/logout", status_code=204)
+def master_logout(digest: str = Depends(require_master_session), api_key: Any = Depends(get_api_key)):
+    try:
+        with SessionLocal.begin() as db:
+            db.query(MasterSession).filter_by(token_digest=digest).delete()
+    except Exception:
+        raise HTTPException(status_code=503, detail="Não foi possível revogar a sessão.")
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
 
 @app.get("/api/v1/master/session")
 def master_session(_: Any = Depends(require_master_session), api_key: Any = Depends(get_api_key)):
@@ -660,7 +757,7 @@ def master_backup(_: Any = Depends(require_master_session), api_key: Any = Depen
 @app.post("/api/v1/master/media-authenticity")
 async def master_media_authenticity(
     file: Optional[UploadFile] = File(None),
-    media_url: Optional[str] = Form(None),
+    media_url: Optional[str] = Form(None, max_length=2048),
     _: Any = Depends(require_master_session),
     api_key: Any = Depends(get_api_key),
 ):
@@ -685,9 +782,9 @@ async def master_media_authenticity(
         registrar_log(f"Detector de mídia IA executado: {mime_type} ({len(data)} bytes)", "INFO")
         return result
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise HTTPException(status_code=400, detail="Não foi possível validar a mídia informada.")
     except Exception as exc:
-        registrar_log(f"Erro no detector de mídia IA: {exc}", "ERRO")
+        registrar_log("Erro no detector de mídia IA.", "ERRO")
         raise HTTPException(status_code=500, detail="Não foi possível analisar a mídia neste momento.")
 
 if __name__ == "__main__":

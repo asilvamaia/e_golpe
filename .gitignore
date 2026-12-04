@@ -44,3 +44,25 @@ Thumbs.db
 
 # Whitelist Flutter app source files
 !/mobile_app/lib/
+
+# Local secrets, exports, and deploy artifacts
+.env.*
+!.env.example
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3-shm
+*.sqlite3-wal
+*.pem
+*.key
+dataset_treino*.json
+feedbacks.json
+usuarios_cadastrados.json
+phishtank_data.json
+clean_cache.py
+/scratch/
+*.rar
+*.tar
+*.zip
+*.gz
+*.ipa

@@ -1,62 +1,87 @@
-import { NextRequest, NextResponse } from "next/server";
+import { randomUUID } from "node:crypto";
+import type { NextRequest } from "next/server";
+import { analysisFailure, normalizeAnalysisResponse } from "@/lib/analysis-response";
+import type { AnalysisFailure } from "@/lib/analysis-response";
+import { backendHeaders, backendUrl } from "@/lib/master-backend";
+import { noStoreJson, safeBackendResponse } from "@/lib/http-security";
+import { BodyTooLarge, JSON_LIMIT, UPLOAD_LIMIT, readJson, readLimitedBody, BodyReadTimeout } from "@/lib/request-body";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
 
-const allowedPaths = new Set([
-  "api/v1/analyze",
-  "api/v1/analyze-text",
-  "api/v1/analyze-file",
-  "api/v1/check-password",
-  "api/v1/feedback",
-  "api/v1/stats",
-  "health",
-]);
+const readPaths = new Set(["api/v1/stats", "health"]);
+const writePaths = new Set(["api/v1/analyze", "api/v1/analyze-text", "api/v1/analyze-file", "api/v1/check-password", "api/v1/feedback"]);
 
 async function proxy(request: NextRequest, context: { params: Promise<{ path: string[] }> }) {
   const { path } = await context.params;
   const joinedPath = path.join("/");
-  if (!allowedPaths.has(joinedPath)) {
-    return NextResponse.json({ detail: "Rota não permitida." }, { status: 404 });
+  const isRead = request.method === "GET";
+  if (!(isRead ? readPaths : writePaths).has(joinedPath)) {
+    return noStoreJson({ detail: "Rota não permitida." }, 404);
   }
 
-  const baseUrl = (
-    process.env.API_BASE_URL ?? "https://ia-contra-fraude.fly.dev"
-  ).replace(/\/$/, "");
-
-  const target = new URL(`${baseUrl}/${joinedPath}`);
-  request.nextUrl.searchParams.forEach((value, key) => target.searchParams.set(key, value));
-
-  const headers = new Headers();
-  const contentType = request.headers.get("content-type");
-  if (contentType) headers.set("content-type", contentType);
-  headers.set("accept", "application/json");
-  if (process.env.API_KEY_SECRET) headers.set("x-api-key", process.env.API_KEY_SECRET);
-
-  try {
-    const response = await fetch(target, {
-      method: request.method,
-      headers,
-      body: request.method === "GET" ? undefined : await request.arrayBuffer(),
-      cache: "no-store",
-      signal: AbortSignal.timeout(58_000),
-    });
-    const responseType = response.headers.get("content-type") ?? "application/json";
-    if (!response.ok && !responseType.includes("application/json")) {
-      return NextResponse.json(
-        { detail: "Serviço de análise temporariamente indisponível. Tente novamente em instantes." },
-        { status: response.status >= 500 ? response.status : 502 },
-      );
+  const headers = backendHeaders();
+  const isUpload = joinedPath === "api/v1/analyze-file";
+  const isPasswordCheck = joinedPath === "api/v1/check-password";
+  const isAnalysis = isUpload || joinedPath === "api/v1/analyze" || joinedPath === "api/v1/analyze-text";
+  const reference = isAnalysis ? randomUUID().replaceAll("-", "").slice(0, 16) : undefined;
+  const started = Date.now();
+  const upstreamTimeout = AbortSignal.timeout(isAnalysis ? 50_000 : 58_000);
+  function report(failure: AnalysisFailure, upstreamStatus?: number) {
+    if (failure.status >= 500) {
+      // Fixed allowlisted path and server-generated code only; no payload,
+      // credentials, URLs, upstream text, or client identifiers.
+      console.warn(JSON.stringify({ event: "analysis_gateway_failure", reference, route: joinedPath,
+        code: failure.code, upstreamStatus, durationMs: Date.now() - started }));
     }
-    return new NextResponse(response.body, {
-      status: response.status,
-      headers: { "content-type": responseType, "cache-control": "no-store" },
+    return noStoreJson({ detail: failure.detail, reference }, failure.status);
+  }
+  try {
+    let body: ArrayBuffer | string | undefined;
+    if (!isRead) {
+      const type = request.headers.get("content-type") ?? "";
+      const mime = type.split(";", 1)[0].trim().toLowerCase();
+      if (mime !== (isUpload ? "multipart/form-data" : "application/json")) {
+        return noStoreJson({ detail: "Formato inválido." }, 415);
+      }
+      headers.set("content-type", type);
+      body = await readLimitedBody(request, isUpload ? UPLOAD_LIMIT : isPasswordCheck ? 128 : JSON_LIMIT);
+      if (isPasswordCheck) {
+        let parsed: unknown;
+        try {
+          parsed = readJson(body);
+        } catch {
+          return noStoreJson({ detail: "Consulta de senha inválida." }, 400);
+        }
+        if (!parsed || typeof parsed !== "object" || !("prefix" in parsed) ||
+          Object.keys(parsed).length !== 1 || typeof parsed.prefix !== "string" ||
+          !/^[0-9A-F]{5}$/.test(parsed.prefix)) {
+          return noStoreJson({ detail: "Envie somente o prefixo do hash, nunca a senha." }, 400);
+        }
+        body = JSON.stringify({ prefix: parsed.prefix });
+      }
+    }
+
+    const target = new URL(backendUrl(joinedPath));
+    if (isUpload) target.searchParams.set("source", "web_next");
+    if (reference) headers.set("x-egolpe-request-id", reference);
+    const response = await fetch(target, {
+      method: request.method, headers, body, redirect: isAnalysis ? "manual" : "error", cache: "no-store",
+      signal: AbortSignal.any([request.signal, upstreamTimeout]),
     });
-  } catch {
-    return NextResponse.json(
-      { detail: "O serviço de análise demorou mais que o esperado. Tente novamente." },
-      { status: 504 },
-    );
+    if (isAnalysis) {
+      const result = await normalizeAnalysisResponse(response);
+      if (!result.ok) return report(upstreamTimeout.aborted ? analysisFailure("timeout") : result, response.status);
+      return noStoreJson(result.data, response.status);
+    }
+    return safeBackendResponse(response);
+  } catch (error) {
+    if (error instanceof BodyReadTimeout) return noStoreJson({ detail: "Tempo limite do envio excedido." }, 408);
+    if (error instanceof BodyTooLarge) {
+      return noStoreJson({ detail: "O envio excede o tamanho permitido." }, 413);
+    }
+    if (isAnalysis) return report(analysisFailure(upstreamTimeout.aborted ? "timeout" : "transport"));
+    return noStoreJson({ detail: "Serviço de análise temporariamente indisponível. Tente novamente em instantes." }, 502);
   }
 }
 
